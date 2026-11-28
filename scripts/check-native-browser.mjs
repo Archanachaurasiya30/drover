@@ -115,7 +115,15 @@ const botDetail = {
     memorySettings: { compaction: 'off' }, sandboxPolicy: 'own',
     sandboxSettings: { network: 'off', allowedHosts: [] }, sandboxSharedWith: [], buildLimits: {}, runLimits: {},
 };
+const conversationModels = [
+    { model: bot.model, name: 'Sample default' },
+    { model: 'sample-provider/fast', name: 'Sample fast model' },
+    { model: 'another-provider/large', name: 'Sample large model' },
+];
 const thread = { id: '0196f1a0-0000-7000-8000-000000000005', botId, lastActivityAt: '2026-11-18T00:00:00Z', isMain: true };
+const sideLinkThread = {
+    ...thread, id: '0196f1a0-0000-7000-8000-000000000098', isMain: false, title: 'Sample side chat',
+};
 const messages = [{
     id: '0196f1a0-0000-7000-8000-000000000006', threadId: thread.id, position: 1, role: 'assistant',
     parts: [{ kind: 'text', text: 'Sample reply from the conversation history.' }], createdAt: thread.lastActivityAt,
@@ -420,6 +428,7 @@ try {
             let heldRoute;
             let botCreates = 0;
             let acceptsBotRequests;
+            let chosenConversationModel = null;
             // The files the conversation uploaded, in order, by name and bytes: each pasted or dropped file adds one.
             const uploadedFiles = [];
             let projectMoved = false;
@@ -522,10 +531,23 @@ try {
                         ? { maxSteps: null, maxTokens: 5000000, maxDelegations: 2147483647, canRemoveUsageLimit: true }
                         : { maxSteps: 20, maxTokens: 10000, maxDelegations: 3 };
                 }
-                else if (address.endsWith(`/bots/${botId}/threads`)) { body = [thread]; }
+                else if (address.endsWith(`/bots/${botId}/threads`)) {
+                    body = current === 'conversation-links' ? [thread, sideLinkThread] : [thread];
+                }
+                else if (address.endsWith(`/threads/${sideLinkThread.id}`)) { body = sideLinkThread; }
                 else if (address.endsWith('/main-thread') || address.endsWith(`/threads/${thread.id}`)) { body = thread; }
-                else if (address === `/api/spaces/${spaceId}/threads/${thread.id}/models` && route.request().method() === 'GET') {
-                    body = { botModel: bot.model, botModelName: bot.model, chosen: null, models: [{ model: bot.model, name: bot.model }] };
+                else if ([thread.id, sideLinkThread.id].some(id => address === `/api/spaces/${spaceId}/threads/${id}/models`)
+                    && method === 'GET') {
+                    body = current === 'conversation-status'
+                        ? { botModel: bot.model, botModelName: 'Sample default', chosen: chosenConversationModel, models: conversationModels }
+                        : { botModel: bot.model, botModelName: bot.model, chosen: null, models: [{ model: bot.model, name: bot.model }] };
+                }
+                else if (current === 'conversation-status' && address.endsWith(`/threads/${thread.id}/model`) && method === 'PUT') {
+                    chosenConversationModel = route.request().postDataJSON().model ?? null;
+                    body = { botModel: bot.model, botModelName: 'Sample default', chosen: chosenConversationModel, models: conversationModels };
+                }
+                else if (current === 'conversation-status' && address.endsWith(`/runs/${heldRun.id}/usage`)) {
+                    body = { runId: heldRun.id, currency: 'USD', own: { inputTokens: 148180, outputTokens: 33921, cost: 0.03 } };
                 }
                 else if (address === `/api/spaces/${spaceId}/threads/search` && route.request().method() === 'POST') {
                     const { query } = route.request().postDataJSON() ?? {};
@@ -562,10 +584,10 @@ try {
                 else if (address.endsWith('/summary')) { body = { text: null }; }
                 else if (address.endsWith('/seen')) { await route.fulfill({ status: 204 }); return; }
                 else if (address.endsWith('/stream')) {
-                    if (current === 'conversation-load-failed' || current === 'conversation-unusable-tool-request') {
-                        // A stream that ends reports a reconnection, which reads the conversation again by itself.
-                        // Hold this one open so the retry scene checks the button rather than an automatic retry,
-                        // and the unusable-tool-request scene is not redrawn mid-keypress by a reconnect loop.
+                    if (current === 'conversation-load-failed' || current === 'conversation-unusable-tool-request'
+                        || current === 'conversation-status') {
+                        // A stream that ends triggers a reconnect and redraw. Keep these scenes on the same frame
+                        // as they exercise retry, regenerated replies, and the composer and model popups.
                         return;
                     }
 
@@ -628,7 +650,7 @@ try {
                     activeConcurrentPictureRequests--;
                     body = { image: samplePng };
                 }
-                else if (address.endsWith(`/threads/${thread.id}/attachment-rules`)) {
+                else if ([thread.id, sideLinkThread.id].some(id => address.endsWith(`/threads/${id}/attachment-rules`))) {
                     body = { maxFileBytes: 26214400, maxFilesPerMessage: 10, modelReadsImages: true, hasSandbox: true };
                 }
                 else if (address.endsWith(`/threads/${thread.id}/files`) && route.request().method() === 'POST') {
@@ -683,8 +705,25 @@ try {
                         return;
                     }
 
-                    body = current === 'conversation-links'
-                        ? [{ ...messages[0], parts: [{ kind: 'text', text: 'Sample reply with a source.' }, { kind: 'source', text: 'Sample external source', url: `${origin}/sample-external` }] }]
+                    const sideChat = address.endsWith(`/threads/${sideLinkThread.id}/messages`);
+                    body = current === 'conversation-status'
+                        ? [{ ...messages[0], parts: [messages[0].parts[0]], runId: heldRun.id,
+                            runPrincipalUserId: person.userId, model: bot.model }]
+                        : current === 'conversation-links'
+                        ? [{
+                            ...messages[0],
+                            id: sideChat ? '0196f1a0-0000-7000-8000-000000000099' : messages[0].id,
+                            threadId: sideChat ? sideLinkThread.id : thread.id,
+                            parts: [
+                                { kind: 'text', text: 'Sample reply with a source.' },
+                                {
+                                    kind: 'source',
+                                    text: sideChat ? 'Sample side source' : 'Sample external source',
+                                    url: `${origin}/sample-external`,
+                                },
+                                { kind: 'source', text: 'Sample unsafe source', url: 'javascript:alert(1)' },
+                            ],
+                        }]
                         : current === 'conversation-unusable-tool-request'
                             ? (unusableRegenerateRequests > 0 ? unusableMessages.slice(0, 3) : unusableMessages)
                             : current === 'conversation-search' ? searchMessages : messages;
@@ -1151,18 +1190,59 @@ try {
             assert.equal(unusableRegenerateRequests, 1, 'Try again on an unusable tool-request reply must invoke the existing regenerate flow.');
             progress(`conversation-unusable-tool-request ${width} ${theme}`);
             current = 'conversation-links';
-            await page.route(`${origin}/sample-external`, route => route.fulfill({
-                contentType: 'text/html', body: '<!DOCTYPE html><title>Sample external destination</title>',
-            }));
-            await page.goto(`${origin}/talk/${botId}`);
+            const destination = `${origin}/sample-external`;
+            let sourceNavigations = 0;
+            await page.route(destination, route => {
+                sourceNavigations++;
+                return route.fulfill({
+                    contentType: 'text/html', body: '<!DOCTYPE html><title>Sample external destination</title>',
+                });
+            });
+
+            const loadLinks = async (suffix = '') => {
+                await page.goto(`${origin}/talk/${botId}${suffix}`);
+                await page.locator('.uno-loader').waitFor({ state: 'hidden', timeout: 60000 });
+            };
+            const assertSourceOpened = async (previousNavigations) => {
+                await page.waitForURL(destination, { timeout: 10000 });
+                assert.equal(await page.title(), 'Sample external destination');
+                assert.equal(sourceNavigations, previousNavigations + 1, 'One gesture causes one navigation.');
+            };
+            const openByPointer = async (link, scene) => {
+                await link.waitFor({ state: 'visible', timeout: 60000 });
+                await page.screenshot({ path: path.join(pictures, `${scene}-${width}-${theme}.png`) });
+                const previousNavigations = sourceNavigations;
+                await link.click({ timeout: 10000 });
+                await assertSourceOpened(previousNavigations);
+            };
+
             const externalSource = page.getByRole('link', { name: /Sample external source,/ });
-            await externalSource.waitFor({ state: 'attached', timeout: 60000 });
-            // A popup blocker can return a fake successful window instead of null. Links must not depend on that result.
+            await loadLinks();
+            await externalSource.waitFor({ state: 'visible', timeout: 60000 });
+            assert.equal(await page.getByRole('link', { name: /Sample unsafe source/ }).count(), 0,
+                'A source with an unsafe scheme is not a link.');
+            assert.equal(page.url(), `${origin}/talk/${botId}`, 'Unsafe schemes do not navigate.');
+
+            // A popup blocker can return a fake successful window instead of null.
             await page.evaluate(() => { window.open = () => ({ closed: false }); });
-            await externalSource.dispatchEvent('click');
-            await page.waitForURL(`${origin}/sample-external`, { timeout: 10000 });
-            assert.equal(await page.title(), 'Sample external destination');
-            progress(`direct external link ${width} ${theme}`);
+            await openByPointer(externalSource, 'main-conversation-source');
+            progress(`source link by pointer ${width} ${theme}`);
+
+            await loadLinks();
+            await externalSource.waitFor({ state: 'visible', timeout: 60000 });
+            const beforeKeyboard = sourceNavigations;
+            await externalSource.press('Enter');
+            await assertSourceOpened(beforeKeyboard);
+            progress(`source link by keyboard ${width} ${theme}`);
+
+            await loadLinks(`/side/${sideLinkThread.id}`);
+            const sideSource = page.getByRole('link', { name: /Sample side source,/ });
+            await openByPointer(sideSource, 'side-chat-source');
+            progress(`side chat source link by pointer ${width} ${theme}`);
+            current = 'conversation-status';
+            await loadLinks();
+            await checkConversationStatus(page, width, theme);
+            progress(`conversation status and popups ${width} ${theme}`);
             progress(`closing the ${width} ${theme} context`);
             await context.close();
         }
@@ -1299,25 +1379,28 @@ async function composerRingCheck(page) {
 
 async function checkComposerBounds(page) {
     const field = page.getByRole('textbox', { name: 'Message to Sample bot', exact: true });
-    const buttons = ['More options', 'Attach', 'Send'];
+    const buttons = ['More options', 'Send'];
     const { settled, close } = await composerRingCheck(page);
     const more = page.getByRole('button', { name: 'More options', exact: true });
+    const attach = page.getByRole('menuitem', { name: 'Attach file', exact: true });
 
     try {
-        await more.dispatchEvent('click');
-        await settled('options open', buttons.filter(label => label !== 'Send'));
+        await settled('empty field', ['More options']);
         await field.focus();
         await page.keyboard.type('one');
         await page.keyboard.press('Shift+Enter');
         await page.keyboard.type('two');
         await page.keyboard.press('Shift+Enter');
         await page.keyboard.type('three');
-        await settled('options open and the field three lines tall', buttons);
-        await more.dispatchEvent('click');
-        await settled('options closed and the field three lines tall', ['More options', 'Send']);
-        await more.dispatchEvent('click');
-        await settled('options open again', buttons);
-        await more.dispatchEvent('click');
+        await settled('field three lines tall', buttons);
+
+        const before = await field.boundingBox();
+        await more.press('Enter');
+        await attach.waitFor({ state: 'visible', timeout: 5000 });
+        assert.deepEqual(await field.boundingBox(), before, 'Opening the plus menu keeps the multiline field in place.');
+        await page.keyboard.press('Escape');
+        await attach.waitFor({ state: 'hidden', timeout: 5000 });
+        await settled('multiline field after dismissing the menu', buttons);
         await field.focus();
         await page.keyboard.press('ControlOrMeta+A');
         await page.keyboard.press('Delete');
@@ -1510,12 +1593,10 @@ async function checkPastedAndDroppedFiles(page, uploadedFiles, width, theme) {
     const moreBox = await more.boundingBox({ timeout: 5000 });
     assert.ok(moreBox, 'More options has an accessible box in the composer.');
     await page.mouse.click(moreBox.x + moreBox.width / 2, moreBox.y + moreBox.height / 2);
-    const attach = page.getByRole('button', { name: 'Attach', exact: true });
+    const attach = page.getByRole('menuitem', { name: 'Attach file', exact: true });
     await attach.waitFor({ state: 'attached', timeout: 5000 });
-    const closeBox = await more.boundingBox({ timeout: 5000 });
-    assert.ok(closeBox, 'More options still has an accessible box while options are open.');
-    await page.mouse.click(closeBox.x + closeBox.width / 2, closeBox.y + closeBox.height / 2);
-    await attach.waitFor({ state: 'detached', timeout: 5000 });
+    await page.keyboard.press('Escape');
+    await attach.waitFor({ state: 'hidden', timeout: 5000 });
 
     const fieldBox = await field.boundingBox({ timeout: 5000 });
     assert.ok(fieldBox, 'The message field has an accessible box in the composer.');
@@ -1978,6 +2059,95 @@ async function typeSearch(page, box, words) {
 
 // Exercises conversation search (empty state, clear, hit list, ArrowDown/ArrowUp) and verifies opening an older hit
 // scrolls its message into the viewport rather than remaining stuck at the conversation foot.
+async function checkConversationStatus(page, width, theme) {
+    const button = name => page.getByRole('button', { name, exact: typeof name === 'string' });
+    const model = name => button(`Model for this conversation, ${name}`);
+    const click = async target => {
+        await target.waitFor({ state: 'visible', timeout: 10000 });
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        const bounds = await target.boundingBox();
+        assert(bounds, 'The control has pointer bounds.');
+        await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+    };
+    const search = page.getByRole('textbox', { name: 'Search models', exact: true });
+    const capture = name => page.screenshot({ path: path.join(pictures, `${name}-${width}-${theme}.png`) });
+    await model('Sample default').waitFor({ state: 'visible', timeout: 15000 });
+    await button(/Usage for this reply, In 148,180, Out 33,921, USD 0.03/).waitFor({ state: 'visible' });
+    await capture('conversation-status');
+
+    const more = button('More options');
+    const attach = page.getByRole('menuitem', { name: 'Attach file', exact: true });
+    const composer = page.getByRole('textbox', { name: 'Message to Sample bot', exact: true });
+    const baseline = await composer.boundingBox();
+    await click(more);
+    await attach.waitFor({ state: 'visible' });
+    const anchorBounds = await more.boundingBox();
+    const menuBounds = await attach.boundingBox();
+    assert(menuBounds.y + menuBounds.height <= anchorBounds.y, 'Attach opens above the plus button.');
+    assert.deepEqual(await composer.boundingBox(), baseline, 'Opening message actions leaves the composer in place.');
+    await capture('conversation-status-actions');
+    await page.mouse.click(anchorBounds.x + anchorBounds.width / 2, anchorBounds.y - menuBounds.height - 50);
+    await attach.waitFor({ state: 'hidden' });
+
+    await click(more);
+    // Force the standard HTML picker, which the browser driver can supply a file to.
+    await page.evaluate(() => { window.showOpenFilePicker = undefined; });
+    const [chooser] = await Promise.all([page.waitForEvent('filechooser', { timeout: 10000 }), click(attach)]);
+    await attach.waitFor({ state: 'hidden' });
+    await chooser.setFiles({ name: 'sample-chooser.txt', mimeType: 'text/plain', buffer: Buffer.from('Sample attachment.') });
+    await waitForShown(page, '1 file ready to send.');
+    const remove = button('Remove sample-chooser.txt');
+    await remove.press('Space');
+    await remove.waitFor({ state: 'hidden' });
+
+    await click(model('Sample default'));
+    await search.waitFor({ state: 'visible' });
+    await page.getByRole('heading', { name: 'sample-provider', exact: true }).waitFor({ state: 'visible' });
+    await page.getByRole('heading', { name: 'another-provider', exact: true }).waitFor({ state: 'visible' });
+    await button("Use the bot's default").waitFor({ state: 'visible' });
+    await search.fill('no-such-model');
+    await waitForShown(page, 'No matching models. Try a different search.');
+    await capture('conversation-status-models-empty');
+    await search.fill('fast');
+    await click(button('Sample fast model'));
+    await search.waitFor({ state: 'hidden' });
+    await model('Sample fast model').waitFor({ state: 'visible' });
+
+    await model('Sample fast model').press('Enter');
+    await search.waitFor({ state: 'visible' });
+    await page.getByRole('heading', { name: 'Recent models', exact: true }).waitFor({ state: 'visible' });
+    await capture('conversation-status-models');
+    await page.keyboard.press('Escape');
+    await search.waitFor({ state: 'hidden' });
+
+    await click(model('Sample fast model'));
+    await search.waitFor({ state: 'visible' });
+    await click(page.getByRole('main').getByRole('heading', { name: 'Sample bot', exact: true }));
+    await search.waitFor({ state: 'hidden' });
+
+    if (width === 360) {
+        await click(page.getByRole('link', { name: 'Back to conversations', exact: true }));
+    }
+    const account = button(width === 360 ? 'Account for Sample person' : 'Sample person');
+    await click(account);
+    await click(page.getByRole('menuitem', { name: 'Appearance', exact: true }));
+    const setting = page.getByLabel('Show conversation status bar', { exact: true });
+    await setting.press('Space');
+    await page.waitForFunction(() => localStorage.getItem('drover.conversation.status-line') === 'off');
+    await capture('conversation-status-setting');
+    await click(page.getByRole('button', { name: 'Close', exact: true }));
+    if (width === 360) {
+        await click(page.getByRole('link', { name: 'Sample bot', exact: true }));
+    }
+    await model('Sample fast model').waitFor({ state: 'hidden' });
+    await click(more);
+    await click(page.getByRole('menuitem', { name: 'Model for this conversation', exact: true }));
+    await search.waitFor({ state: 'visible' });
+    await click(button("Use the bot's default"));
+    await search.waitFor({ state: 'hidden' });
+    await capture('conversation-status-hidden');
+}
+
 async function checkConversationSearch(page, width) {
     const target = width === 360 ? '/' : `/talk/${botId}`;
     await page.evaluate(url => { history.pushState(null, '', url); dispatchEvent(new PopStateEvent('popstate')); }, target);
